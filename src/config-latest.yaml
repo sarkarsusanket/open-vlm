@@ -1,0 +1,114 @@
+# lightning.pytorch==2.6.6
+seed_everything: 0
+trainer:
+  accelerator: auto
+  strategy: auto
+  devices: auto
+  num_nodes: 1
+  precision: bf16-mixed
+  logger: null
+  callbacks: null
+  fast_dev_run: false
+  max_epochs: 500
+  min_epochs: null
+  max_steps: -1
+  min_steps: null
+  max_time: null
+  limit_train_batches: null
+  limit_val_batches: null
+  limit_test_batches: null
+  limit_predict_batches: null
+  overfit_batches: 0.0
+  val_check_interval: null
+  check_val_every_n_epoch: 1
+  num_sanity_val_steps: null
+  log_every_n_steps: 10
+  enable_checkpointing: null
+  enable_progress_bar: null
+  enable_model_summary: null
+  accumulate_grad_batches: 8
+  gradient_clip_val: null
+  gradient_clip_algorithm: null
+  deterministic: null
+  benchmark: null
+  inference_mode: true
+  use_distributed_sampler: true
+  profiler: null
+  detect_anomaly: false
+  barebones: false
+  plugins: null
+  sync_batchnorm: false
+  reload_dataloaders_every_n_epochs: 0
+  default_root_dir: null
+  enable_autolog_hparams: true
+  model_registry: null
+model:
+  image_model_name: ViT-B/32
+  weights_dir: /data/ssarkar/vlm/weights/openai-clip
+  embed_dim: 512
+  image_resolution: 224
+  context_length: 77
+  tokenizer_name: openai/clip-vit-base-patch16
+  learning_rate: 1.0e-05
+  weight_decay: 0.1
+  warmup_steps: 2000
+  loss_type: siglip
+  use_mrl: true
+  mrl_dims:
+  - 64
+  - 128
+  - 256
+  use_masks: true
+  use_hard_negatives: true
+  use_keywords: true
+  w_global: 1.0
+  w_translated: 0.1
+  w_translated_consistency: 0.0
+  w_dense: 0.0
+  w_dense_cap: 0.0
+  w_dense_cap_cf: 0.5
+  w_region: 0.0
+  w_counter: 0.0
+  counter_margin: 0.5
+  counter_tau: 0.1
+  w_threshold: 0.0
+  threshold_pos: 0.5
+  threshold_neg: 0.1
+  w_uniform: 0.0
+  w_silhouette: 0.0
+  region_min_coverage: 0.1
+data:
+  data_dir: /data/ssarkar/vlm/datav0
+  image_col: image
+  batch_size: 1024
+  num_workers: 30
+  val_fraction: 0.1
+  split_seed: 0
+  sample_fraction: 1.0
+  sample_seed: 0
+  block_names: null
+  dense_max_sentences: 5
+  hard_neg_per_image: 4
+  keyword_subsets: 2
+  keyword_negs: 2
+  keyword_hard_negs: 1
+  keyword_hard_neg_swap: 1
+  mask_subdir: masks
+  max_regions_per_image: 8
+  region_template: '{}'
+  crop_scale:
+  - 0.5
+  - 1.0
+  hflip_prob: 0.0
+  row_group_cache: 4
+watchmodel: false
+ckpt_path: /home/ssarkar/open-vlm/open-vlm/3zwym4kt/checkpoints/epoch=12-step=13572.ckpt
+init_ckpt_path: null
+use_wandb: true
+wandb_project: open-vlm
+wandb_entity: null
+wandb_tags: openai-clip,vit-b16,end2end,MRL,multilingual,regionloss,keywordloss,cf-hardnegs
+wandb_offline: false
+wandb_every_n_steps: 100
+optimizer: null
+lr_scheduler: null

@@ -1,0 +1,11 @@
+torch
+lightning
+transformers
+pandas
+pyarrow
+torchvision
+jsonargparse[signatures]
+fastparquet
+pillow
+numpy
+wandb

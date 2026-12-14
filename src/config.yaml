@@ -1,0 +1,97 @@
+# ---- Weights & Biases tracking (losses, GPU util/mem, CPU/RAM, lr, throughput, hparams)
+use_wandb: true
+wandb_project: "open-vlm"
+wandb_entity: null            # set your W&B team/user if needed
+wandb_tags:  "openai-clip,vit-b16,end2end,MRL,multilingual,regionloss,keywordloss,cf-hardnegs"
+wandb_offline: false          # true -> log locally, sync later with `wandb sync`
+wandb_every_n_steps: 100       # sampling cadence for GPU/CPU/RAM metrics
+
+# ---- checkpoints
+ckpt_path: null                # exact resume: restores weights + optimizer + scheduler + epoch/step
+                                # e.g. /path/to/lightning_logs/version_0/checkpoints/last.ckpt
+init_ckpt_path: null           # warm start / "starter": loads ONLY model weights, fresh optimizer,
+                                # scheduler and epoch (use this to fine-tune from another run)
+
+model:
+  # ---- CLIP variant (one source of truth; forwarded to the datamodule)
+  image_model_name: "ViT-B/32"   # ViT-B/16 | ViT-B/32  (both 512-d joint space)
+  weights_dir: "/data/ssarkar/vlm/weights/openai-clip"
+  # ---- architecture / tokeniser (must match the variant; the model infers them from the .pt)
+  embed_dim: 512
+  image_resolution: 224          # also forwarded to the datamodule
+  context_length: 77             # CLIP BPE context (also forwarded to the datamodule)
+  tokenizer_name: "openai/clip-vit-base-patch16"
+  # ---- training
+  learning_rate: 1e-5            # end-to-end CLIP fine-tuning rate
+  weight_decay: 0.1
+  warmup_steps: 2000
+
+  # ---- losses (recipe unchanged from the DINOv2+Qwen run)
+  loss_type: siglip              # clip (softmax, no bias) | siglip (scale=log 10, learnable bias=-10)
+  use_mrl: true                  # Matryoshka: also apply the contrastive losses on every nested
+                                 # prefix; geometry losses (uniform / silhouette) run once at full width
+  mrl_dims: [64, 128, 256]       # nested widths; the full embed_dim (512) is always included last
+  use_masks: true                # true -> load masks + region-level loss; false -> no mask-related work
+  use_hard_negatives: true       # dense hard negatives: the cf_dense_caption sentence negating
+                                 # sentence j (needs w_dense > 0)
+  use_keywords: true             # positive keyword combinations + absent/swapped-keyword negatives
+  w_global: 1.0                  # summary caption  <-> image CLS
+  w_translated: 0.1              # translated summary <-> image CLS; only ~30% of the rows have one;
+                                 # 0 disables
+  w_translated_consistency: 0.0  # mean over translations of 1 - cos(English summary, translated
+                                 # summary); keeps each language aligned with its English source
+  w_dense: 0                   # each dense sentence <-> its image (+ cf hard negatives); 0 disables
+  w_dense_cap: 0               # whole dense caption <-> image (GCL); 0 disables
+  w_dense_cap_cf: 0.5            # whole dense paragraph (pos) vs. whole counterfactual paragraph
+                                 # (neg) <-> image; 0 disables
+  w_region: 0                  # masked patch tokens <-> keyword text; only used if use_masks
+  # counterfactual margin loss (dense sentences + keywords)
+  w_counter: 0
+  counter_margin: 0.5            # m in  m * (1 - s(a+, a-))
+  counter_tau: 0.1               # temperature dividing the softplus argument
+  # threshold (hinge-squared) loss on positive / negative similarities
+  w_threshold: 0
+  threshold_pos: 0.5             # t+ : positives are pulled above this
+  threshold_neg: 0.1             # t- : negatives are pushed below this
+  # geometry regularisers
+  w_uniform: 0
+  w_silhouette: 0
+  region_min_coverage: 0.1       # a patch counts for a region if >= 10% of it is inside the mask
+
+data:
+  data_dir: "/data/ssarkar/vlm/datav0"   # block_XX.parquet (one ~10k-row group each, after the
+                                          # row-group rewrite) + masks/block_XX/
+  image_col: "image"
+  batch_size: 1024            # per-GPU per-step; the per-batch text bank (dense + cf-negs +
+                             # keywords + regions + translated) is what eats VRAM, and at 512 the
+                             # peak hit ~135GB — over the 140GB H200 on heavy batches (OOM).
+                             # 256 keeps the peak ~70GB with margin.
+  num_workers: 30
+  val_fraction: 0.1
+  split_seed: 0
+  sample_fraction: 1.0           # train on a random subset of the train split (1.0 = every row)
+  sample_seed: 0
+  # dense captions / hard negatives
+  dense_max_sentences: 5
+  hard_neg_per_image: 4          # dense sentences per image that get a cf-negative twin
+                                 # (cf sentence j negates dense sentence j)
+  # keyword groups
+  keyword_subsets: 2             # positive combos sampled per image
+  keyword_negs: 2                # absent single keywords used as negatives per image
+  keyword_hard_negs: 1           # swapped-keyword hard negatives per image
+  keyword_hard_neg_swap: 1       # keywords replaced when building a hard negative
+  # regions
+  mask_subdir: "masks"
+  max_regions_per_image: 8
+  region_template: "{}"          # region text = the bare keyword
+  # augmentation (dense captions mention north/east/left/right: no flips)
+  crop_scale: [0.5, 1.0]
+  hflip_prob: 0.0
+  row_group_cache: 4             # LRU of decoded row groups per worker (10k rows ~ 157MB image col)
+
+trainer:
+  accelerator: auto             # auto -> all visible CUDA devices (do NOT pin CUDA_VISIBLE_DEVICES here)
+  devices: auto                 # auto -> every GPU Lightning can see, DDP across them
+  max_epochs: 500
+  precision:  bf16-mixed
+  accumulate_grad_batches: 8  # effective batch = 256 x 2 = 512 (same as before, half the VRAM)

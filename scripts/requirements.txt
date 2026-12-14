@@ -1,0 +1,14 @@
+# --- vllm caption enrichment (enrich_captions.py) ---
+vllm>=0.6
+pandas>=2.0
+pyarrow>=15.0
+tqdm>=4.60
+
+# --- SAM 3 masking (generate_sam_masks.py) ---
+# sam3 repo itself: pip install -e scripts/sam3  (or the script adds it to sys.path)
+timm>=1.0.17
+ftfy==6.1.1
+iopath>=0.1.10
+pycocotools
+# NOTE: if setuptools >= 81 is installed, pkg_resources is missing;
+# generate_sam_masks.py auto-shims it, so no setuptools pin is required.
