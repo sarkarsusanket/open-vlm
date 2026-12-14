@@ -1,0 +1,79 @@
+# lightning.pytorch==2.6.5
+seed_everything: 0
+trainer:
+  accelerator: auto
+  strategy: auto
+  devices: auto
+  num_nodes: 1
+  precision: bf16-mixed
+  logger: null
+  callbacks: null
+  fast_dev_run: false
+  max_epochs: 30
+  min_epochs: null
+  max_steps: -1
+  min_steps: null
+  max_time: null
+  limit_train_batches: null
+  limit_val_batches: 100.0
+  limit_test_batches: null
+  limit_predict_batches: null
+  overfit_batches: 0.0
+  val_check_interval: null
+  check_val_every_n_epoch: 1
+  num_sanity_val_steps: null
+  log_every_n_steps: 10
+  enable_checkpointing: true
+  enable_progress_bar: null
+  enable_model_summary: null
+  accumulate_grad_batches: 1
+  gradient_clip_val: null
+  gradient_clip_algorithm: null
+  deterministic: null
+  benchmark: null
+  inference_mode: true
+  use_distributed_sampler: true
+  profiler: null
+  detect_anomaly: false
+  barebones: false
+  plugins: null
+  sync_batchnorm: false
+  reload_dataloaders_every_n_epochs: 0
+  default_root_dir: /data/susanket/vlm/reasoning-finetune
+  enable_autolog_hparams: true
+  model_registry: null
+model:
+  init_ckpt_path: /data/susanket/vlm/checkpoints/open-vlm/OpenCLIP-finetune-12epoch/checkpoints/epoch=12-step=13572.ckpt
+  text_unfreeze_fraction: 0.5
+  loss_type: siglip
+  w_global: 0.1
+  w_cap: 0.5
+  w_tgt: 0.5
+  w_ct: 1.0
+  learning_rate: 1.0e-05
+  weight_decay: 0.1
+  warmup_steps: 2000
+data:
+  data_dir: /data/susanket/vlm/reasoning_captions
+  batch_size: 256
+  num_workers: 12
+  val_fraction: 0.1
+  split_seed: 0
+  sample_fraction: 1.0
+  sample_seed: 0
+  file_glob: reasoning_pair_*.parquet
+  image_model_name: ViT-B/32
+  image_resolution: 224
+  context_length: 77
+  tokenizer_name: openai/clip-vit-base-patch16
+  crop_scale:
+  - 0.5
+  - 1.0
+  hflip_prob: 0.0
+  row_group_cache: 2
+use_wandb: false
+wandb_project: open-vlm
+wandb_entity: null
+wandb_offline: false
+optimizer: null
+lr_scheduler: null

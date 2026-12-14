@@ -1,0 +1,59 @@
+# Logical-question retrieval — batch of 50
+# One question per line. Blank lines and lines starting with '#' are ignored.
+# Order = figure number (q01, q02, ...). Edit freely; the batch script reads this file.
+
+# ---- A. built environment / suitability: "where would X be built" (expected strength) ----
+where would a new hospital be built?
+where would a new shopping mall be built?
+where would a new airport be built?
+where would a new bridge cross this river?
+where would a new park be created?
+where would a new playground be built?
+where would a new gas station be built?
+where would a new supermarket be built?
+where would a new apartment complex be built?
+where would a new factory be built?
+where would a new warehouse be built?
+where would a new school be built?
+where would a new stadium be built?
+where would a new parking lot be built?
+where would a new house be built?
+where would a new road be built?
+where would a new railway line be built?
+where would a new wind farm be built?
+where would a new solar panel array be installed?
+where would a new water reservoir be built?
+where would a new dam be built?
+where would a new landfill be built?
+where would a new marina be built?
+where would a farm be expanded?
+where would a new orchard be planted?
+
+# ---- B. hazard / causal: "where would X (go wrong) happen" (mixed) ----
+where is a flood most likely to occur?
+where is a forest fire most likely to start?
+where is a landslide most likely to occur?
+where is drought most likely to be severe?
+where is soil erosion most likely to occur?
+where is the ground most likely to be unstable?
+where would a storm surge reach first?
+where would an earthquake cause the most damage?
+where is a wildfire most likely to spread next?
+where would snow accumulate first in winter?
+where would a mudslide occur after heavy rain?
+where would a flash flood occur first?
+where is the ice most likely to form on water?
+where would a rockfall most likely happen?
+where would wildfire smoke spread first?
+
+# ---- C. change over time / state: "where would X change first" (logical) ----
+where would the pond dry up first?
+where would the crops dry out first in summer?
+where would the forest be cleared first for logging?
+where would farmland turn to development first?
+where would the snow melt first in spring?
+where would vegetation turn brown first in a drought?
+where would crops be harvested first?
+where would new construction appear first?
+where would trees regrow first on bare ground?
+where would the riverbank erode most?

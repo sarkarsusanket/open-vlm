@@ -238,9 +238,10 @@ class OpenAICLIP(nn.Module):
         return self.forward_image(image, return_patches=return_patches)
 
     def encode_text(self, text: torch.Tensor, attention_mask: Optional[torch.Tensor] = None):
-        if isinstance(text, dict):
-            return self.forward_text(text["input_ids"], text.get("attention_mask"))
-        return self.forward_text(text, attention_mask)
+        # accept a dict / BatchEncoding (input_ids + attention_mask) or bare token ids
+        if isinstance(text, torch.Tensor):
+            return self.forward_text(text, attention_mask)
+        return self.forward_text(text["input_ids"], text.get("attention_mask"))
 
     def logits(self, image_features: torch.Tensor, text_features: torch.Tensor) -> torch.Tensor:
         """exp(scale) * <img, txt> (+ bias) for already L2-normalised features, (N_img, N_txt)."""
@@ -292,18 +293,21 @@ def load_clip_state_dict(path: Union[str, Path]) -> dict:
     return sd
 
 
-def build_model(weight_path: Union[str, Path],
-                logit_scale_init: float = float(np.log(1 / 0.07)),
-                logit_bias_init: Optional[float] = None) -> OpenAICLIP:
-    """Build the OpenAI CLIP architecture from a checkpoint's state dict.
+def build_model_from_state_dict(sd: dict,
+                                logit_scale_init: float = float(np.log(1 / 0.07)),
+                                logit_bias_init: Optional[float] = None) -> OpenAICLIP:
+    """Build the OpenAI CLIP architecture whose dimensions are inferred from ``sd`` and
+    load the weights strictly.
 
     Every architectural dimension (patch size, grid, widths, layer counts, vocab,
     context length) is inferred from the weights, so the same call handles B/16
-    and B/32.
+    and B/32. A SigLIP-style ``logit_bias`` may be present in ``sd`` (a fine-tuned
+    checkpoint) or absent (an official .pt): when it is absent and ``logit_bias_init``
+    is given, the parameter is created (its init value stands); when ``sd`` carries
+    it, the loaded value always wins.
     """
-    sd = load_clip_state_dict(weight_path)
     if "visual.conv1.weight" not in sd:
-        raise ValueError(f"{weight_path}: no 'visual.conv1.weight'; only ViT CLIP variants are supported")
+        raise ValueError(f"{list(sd)[:5]}: no 'visual.conv1.weight'; only ViT CLIP variants are supported")
 
     vision_width = sd["visual.conv1.weight"].shape[0]
     vision_patch_size = int(sd["visual.conv1.weight"].shape[-1])
@@ -319,6 +323,11 @@ def build_model(weight_path: Union[str, Path],
     transformer_layers = max(int(k.split(".")[2]) for k in sd
                              if k.startswith("transformer.resblocks.")) + 1
 
+    if "logit_bias" in sd and logit_bias_init is None:
+        # create the parameter so the strict load can fill it; the init value is
+        # irrelevant because load_state_dict overwrites it
+        logit_bias_init = 0.0
+
     model = OpenAICLIP(
         embed_dim=embed_dim,
         image_resolution=image_resolution,
@@ -333,15 +342,37 @@ def build_model(weight_path: Union[str, Path],
         logit_scale_init=logit_scale_init,
         logit_bias_init=logit_bias_init,
     )
-    # A SigLIP-style bias is added on top of the checkpoint (which has none), so it is the
-    # only key the state dict may legitimately lack.
-    if logit_bias_init is not None:
-        missing = set(model.state_dict()) - set(sd)
-        assert missing == {"logit_bias"}, f"unexpected missing keys: {missing}"
-        model.load_state_dict(sd, strict=False)
-    else:
-        model.load_state_dict(sd, strict=True)
+    model.load_state_dict(sd, strict=True)
     return model.eval()
+
+
+def load_clip_checkpoint_state_dict(path: Union[str, Path]) -> dict:
+    """Model weights of a Lightning checkpoint (``model.*`` / ``module.*`` prefixed)
+    or a plain CLIP state-dict file, returned with the wrapper prefixes stripped."""
+    obj = torch.load(path, map_location="cpu", weights_only=False)
+    if isinstance(obj, dict) and isinstance(obj.get("state_dict"), dict):
+        sd = obj["state_dict"]
+    else:
+        sd = obj
+    if not isinstance(sd, dict) or "visual.conv1.weight" not in sd:
+        # the Lightning wrapper adds a "model." (or "module.") prefix
+        if isinstance(sd, dict) and any(k.startswith("model.visual.conv1.weight") for k in sd):
+            sd = {k: v for k, v in sd.items() if k.startswith("model.")}
+            sd = {k[len("model."):]: v for k, v in sd.items()}
+        elif isinstance(sd, dict) and any(k.startswith("module.visual.conv1.weight") for k in sd):
+            sd = {k: v for k, v in sd.items() if k.startswith("module.")}
+            sd = {k[len("module."):]: v for k, v in sd.items()}
+        elif not isinstance(sd, dict) or "visual.conv1.weight" not in sd:
+            raise ValueError(f"{path}: not a CLIP (Lightning) checkpoint "
+                             f"(expected 'visual.conv1.weight' or 'model.visual.conv1.weight' in the state dict)")
+    return sd
+
+
+def build_model(weight_path: Union[str, Path],
+                logit_scale_init: float = float(np.log(1 / 0.07)),
+                logit_bias_init: Optional[float] = None) -> OpenAICLIP:
+    """Build the OpenAI CLIP from an official .pt / state-dict file (dimensions inferred)."""
+    return build_model_from_state_dict(load_clip_state_dict(weight_path), logit_scale_init, logit_bias_init)
 
 
 def resolve_weight_path(image_model_name: Union[str, Path],

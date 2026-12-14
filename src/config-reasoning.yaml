@@ -1,0 +1,49 @@
+# Reasoning-caption fine-tuning (image tower frozen, last 50% of the text tower + head trainable).
+# Recipe: 0.1*L(I,g) + 0.5*L(I,c_j) + 0.5*L(I,t_j) + 1.0*L(c_j,t_j); everything else is a negative.
+seed_everything: 0
+trainer:
+  accelerator: auto
+  strategy: auto
+  devices: auto
+  precision: bf16-mixed
+  max_epochs: 30
+  log_every_n_steps: 10
+  accumulate_grad_batches: 1
+  limit_val_batches: 100      # cap the val pass (val split is ~300k rows)
+  default_root_dir: "/data/susanket/vlm/reasoning-finetune"
+  enable_checkpointing: true
+model:
+  # the trained checkpoint to fine-tune from (Lightning .ckpt)
+  init_ckpt_path: "/data/susanket/vlm/checkpoints/open-vlm/OpenCLIP-finetune-12epoch/checkpoints/epoch=12-step=13572.ckpt"
+  # last fraction of the text tower's 12 blocks that stays trainable (0.5 -> blocks 7..12)
+  text_unfreeze_fraction: 0.5
+  loss_type: siglip           # siglip (sigmoid) | clip (softmax)
+  # weights of the four positive groups ("everything else" is a full negative)
+  w_global: 0.1               # I <-> global caption (anti-drift regulariser)
+  w_cap: 0.5                  # I <-> c_j (reasoning caption)
+  w_tgt: 0.5                  # I <-> t_j (target)
+  w_ct: 1.0                   # c_j <-> t_j
+  # training
+  learning_rate: 1.0e-5
+  weight_decay: 0.1
+  warmup_steps: 2000
+data:
+  data_dir: "/data/susanket/vlm/reasoning_captions"
+  batch_size: 256             # per GPU per step; each image carries 1 global + 3 caps + 3 targets
+  num_workers: 12
+  val_fraction: 0.1
+  split_seed: 0
+  sample_fraction: 1.0        # 1.0 = every row of the train split
+  sample_seed: 0
+  file_glob: "reasoning_pair_*.parquet"
+  image_model_name: "ViT-B/32"
+  image_resolution: 224
+  context_length: 77
+  tokenizer_name: "openai/clip-vit-base-patch16"
+  crop_scale: [0.5, 1.0]
+  hflip_prob: 0.0
+  row_group_cache: 2          # row groups here are ~20k rows (~300MB image col), smaller cache than datav0
+use_wandb: false
+wandb_project: "open-vlm"
+wandb_entity: null
+wandb_offline: false
