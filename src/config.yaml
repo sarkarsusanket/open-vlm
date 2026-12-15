@@ -2,25 +2,34 @@
 use_wandb: true
 wandb_project: "open-vlm"
 wandb_entity: null            # set your W&B team/user if needed
-wandb_tags:  "openai-clip,vit-b16,end2end,MRL,multilingual,regionloss,keywordloss,cf-hardnegs"
+wandb_tags:  "siglip2,base-patch32-256,256d-joint,end2end,MRL,multilingual,regionloss,keywordloss,cf-hardnegs"
 wandb_offline: false          # true -> log locally, sync later with `wandb sync`
 wandb_every_n_steps: 100       # sampling cadence for GPU/CPU/RAM metrics
 
 # ---- checkpoints
-ckpt_path: null                # exact resume: restores weights + optimizer + scheduler + epoch/step
-                                # e.g. /path/to/lightning_logs/version_0/checkpoints/last.ckpt
+ckpt_path: null                  # exact resume: restores weights + optimizer + scheduler + epoch/step
+                                 # e.g. /path/to/lightning_logs/version_0/checkpoints/last.ckpt
+                                 # (the old ViT-B/32 run ckpt /home/ssarkar/open-vlm/open-vlm/3zwym4kt/
+                                 #  checkpoints/epoch=12-step=13572.ckpt is OpenAI-CLIP only)
 init_ckpt_path: null           # warm start / "starter": loads ONLY model weights, fresh optimizer,
                                 # scheduler and epoch (use this to fine-tune from another run)
 
 model:
-  # ---- CLIP variant (one source of truth; forwarded to the datamodule)
-  image_model_name: "ViT-B/32"   # ViT-B/16 | ViT-B/32  (both 512-d joint space)
-  weights_dir: "/data/ssarkar/vlm/weights/openai-clip"
-  # ---- architecture / tokeniser (must match the variant; the model infers them from the .pt)
+  # ---- backbone toggle (one source of truth; forwarded to the datamodule)
+  #   "ViT-B/16" | "ViT-B/32"             -> OpenAI CLIP   (512-d joint space, local .pt weights)
+  #   "google/siglip2-base-patch32-256"   -> SigLIP2       (256-d joint space, HF Hub weights)
+  # For SigLIP2 set the 4 linked fields below to the siglip2 values (embed_dim 256,
+  # image_resolution 256, context_length 64, tokenizer google/siglip2-base-patch32-256).
+  image_model_name: "google/siglip2-base-patch32-256"
+  weights_dir: "/data/ssarkar/vlm/weights/openai-clip"   # used by the OpenAI CLIP variants only
+  # ---- architecture / tokeniser (must match the variant)
+  # embed_dim = the SHARED joint space (full MRL width): 512 for OpenAI CLIP (native);
+  # 256 for SigLIP2, whose native space is 768-d — a shared 768->256 head maps both towers
+  # into the 256-d space, so the WHOLE 256 dims are used (matching the 256-d image embeddings)
   embed_dim: 512
-  image_resolution: 224          # also forwarded to the datamodule
-  context_length: 77             # CLIP BPE context (also forwarded to the datamodule)
-  tokenizer_name: "openai/clip-vit-base-patch16"
+  image_resolution: 256          # also forwarded to the datamodule (siglip2-...-256 trains at 256px)
+  context_length: 64             # SigLIP2 text context (77 for OpenAI CLIP; forwarded to the datamodule)
+  tokenizer_name: "google/siglip2-base-patch32-256"
   # ---- training
   learning_rate: 1e-5            # end-to-end CLIP fine-tuning rate
   weight_decay: 0.1
@@ -30,7 +39,8 @@ model:
   loss_type: siglip              # clip (softmax, no bias) | siglip (scale=log 10, learnable bias=-10)
   use_mrl: true                  # Matryoshka: also apply the contrastive losses on every nested
                                  # prefix; geometry losses (uniform / silhouette) run once at full width
-  mrl_dims: [64, 128, 256]       # nested widths; the full embed_dim (512) is always included last
+  mrl_dims: [64, 128, 256]       # nested widths; the full embed_dim (512 CLIP / 256 SigLIP2) is always
+                                 # included last — for SigLIP2 that full width IS the whole 256-d space
   use_masks: true                # true -> load masks + region-level loss; false -> no mask-related work
   use_hard_negatives: true       # dense hard negatives: the cf_dense_caption sentence negating
                                  # sentence j (needs w_dense > 0)
@@ -62,7 +72,7 @@ data:
   data_dir: "/data/ssarkar/vlm/datav0"   # block_XX.parquet (one ~10k-row group each, after the
                                           # row-group rewrite) + masks/block_XX/
   image_col: "image"
-  batch_size: 1024            # per-GPU per-step; the per-batch text bank (dense + cf-negs +
+  batch_size: 512            # per-GPU per-step; the per-batch text bank (dense + cf-negs +
                              # keywords + regions + translated) is what eats VRAM, and at 512 the
                              # peak hit ~135GB — over the 140GB H200 on heavy batches (OOM).
                              # 256 keeps the peak ~70GB with margin.

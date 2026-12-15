@@ -169,6 +169,10 @@ class ClipCollator:
     def tokenize(self, texts: List[str]) -> Dict[str, torch.Tensor]:
         enc = self.tokenizer(texts, padding=True, truncation=True, max_length=self.context_length,
                              return_tensors="pt")
+        if "attention_mask" not in enc:
+            # The SigLIP2 (Gemma-style) tokenizer emits input_ids only. Padding is always
+            # right padding with a reserved pad id, so "not pad" IS the attention mask.
+            enc["attention_mask"] = (enc["input_ids"] != self.tokenizer.pad_token_id).to(torch.long)
         return {k: enc[k] for k in ("input_ids", "attention_mask")}
 
     def _keyword_batch(self, keywords: List[List[str]], rng: random.Random):
@@ -391,7 +395,9 @@ class CLIPDataModule(pl.LightningDataModule):
                 hard_neg_per_image=h.hard_neg_per_image,
                 dense_max_sentences=h.dense_max_sentences,
                 use_translated=h.use_translated, use_keywords=h.use_keywords,
-                use_masks=h.use_masks, max_regions_per_image=h.max_regions_per_image)
+                use_masks=h.use_masks, max_regions_per_image=h.max_regions_per_image,
+                image_mean=tuple(info.get("image_mean", (0.48145466, 0.4578275, 0.40821073))),
+                image_std=tuple(info.get("image_std", (0.26862954, 0.26130258, 0.27577711))))
 
         self.train_dataset = AerialClipDataset(self.index, train_idx, cfg(True))
         self.val_dataset = AerialClipDataset(self.index, val_idx, cfg(False))

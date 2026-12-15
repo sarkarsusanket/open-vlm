@@ -1,8 +1,9 @@
-"""OpenAI CLIP (ViT-B/16, ViT-B/32) built to match the official .pt state dicts.
+"""OpenAI CLIP (ViT-B/16, ViT-B/32) built to match the official .pt state dicts,
+and SigLIP2 (google/siglip2-*) built on the HuggingFace implementation.
 
-The class layout mirrors the OpenAI ``clip.py`` model exactly, so the official
-TorchScript checkpoints (``ViT-B-16.pt`` / ``ViT-B-32.pt``, or a plain state dict
-converted from HuggingFace) load with ``strict=True``::
+The OpenAI CLIP layout mirrors the official ``clip.py`` model exactly, so the
+official TorchScript checkpoints (``ViT-B-16.pt`` / ``ViT-B-32.pt``, or a plain
+state dict converted from HuggingFace) load with ``strict=True``::
 
     visual.{conv1, class_embedding, positional_embedding, ln_pre, ln_post, proj,
            transformer.resblocks.N.{attn, ln_1, mlp.c_fc, mlp.c_proj, ln_2}}
@@ -10,14 +11,20 @@ converted from HuggingFace) load with ``strict=True``::
     transformer.resblocks.N.{attn, ln_1, mlp.c_fc, mlp.c_proj, ln_2}
     logit_scale
 
-Both towers are trained end to end (no frozen backbone, no projection head):
-the native 512-d CLIP joint space IS the shared embedding space. The ViT always
-emits (CLS, patches) without coalescing them; the CLS token is used for every
-text<->image loss and the patch tokens feed the region loss wherever masks are
-given. The text tower pools at the EOS token (right padding, pad == EOS == 49407).
+Both backbones are trained end to end (no frozen backbone). The shared embedding
+space is the model's native joint space (512-d for OpenAI CLIP); SigLIP2's native
+space is 768-d, so a single shared learnable head (768 -> embed_dim, default 256)
+maps both towers into the 256-d joint space (the full width, matching the 256-d
+image embeddings). The CLS / pooled summary is used for every text<->image loss
+and the patch tokens feed the region loss wherever masks are given. The OpenAI
+text tower pools at the EOS token (right padding, pad == EOS == 49407); the
+SigLIP2 text tower is bidirectional and pools at the last position (its trained
+readout slot with right padding).
 """
+import math
 import os
-os.environ.setdefault('CUDA_VISIBLE_DEVICES', "3")
+import re
+os.environ.setdefault('CUDA_VISIBLE_DEVICES', "5")
 
 from collections import OrderedDict
 from pathlib import Path
@@ -238,8 +245,9 @@ class OpenAICLIP(nn.Module):
         return self.forward_image(image, return_patches=return_patches)
 
     def encode_text(self, text: torch.Tensor, attention_mask: Optional[torch.Tensor] = None):
-        if isinstance(text, dict):
-            return self.forward_text(text["input_ids"], text.get("attention_mask"))
+        if isinstance(text, dict) or hasattr(text, "input_ids"):  # plain dict or a tokenizer BatchEncoding
+            mask = text.get("attention_mask") if isinstance(text, dict) else getattr(text, "attention_mask", None)
+            return self.forward_text(text["input_ids"], mask)
         return self.forward_text(text, attention_mask)
 
     def logits(self, image_features: torch.Tensor, text_features: torch.Tensor) -> torch.Tensor:
@@ -257,9 +265,92 @@ class OpenAICLIP(nn.Module):
         return logits_per_image, logits_per_image.t()
 
 
+class SigLIP2(nn.Module):
+    """SigLIP2 (google/siglip2-*) with the exact same interface as ``OpenAICLIP``.
+
+    Wraps the HuggingFace ``SiglipModel`` implementation (the ``google/siglip2-*``
+    checkpoints are stored under the ``siglip`` model type), both towers unfrozen:
+
+    * bidirectional text encoder (no causal mask), pooled at the last position —
+      the readout slot SigLIP2 is trained with (right padding to max_length);
+    * ViT without a CLS token: the image summary is a multi-head attention pooling
+      head over the patch tokens;
+    * ``logit_scale`` / ``logit_bias`` come from the checkpoint (sigmoid / SigLIP loss).
+
+    The native joint space is 768-d (base) on both sides. A single shared learnable
+    ``joint_head`` (768 -> ``joint_dim``, default 256) maps both towers into the
+    shared embedding space this repo trains in — the 256-d space of the downstream
+    image embeddings. ``joint_dim == native_dim`` trains in the native space
+    (``joint_head`` is an identity).
+
+    ``forward_image`` returns the joint-space summary (B, D); with
+    ``return_patches=True`` it returns (cls, patches) where patches are the
+    (B, grid^2, D) joint-space patch tokens that feed the region loss.
+    """
+
+    def __init__(self, base: "nn.Module", joint_dim: int = 256):
+        super().__init__()
+        native_dim = base.vision_model.embeddings.embed_dim
+        self.native_dim = native_dim
+        self.embed_dim = joint_dim if joint_dim not in (None, 0) else native_dim
+        self.vision_tower = base.vision_model
+        self.text_tower = base.text_model
+        self.logit_scale = base.logit_scale
+        self.logit_bias = base.logit_bias
+        # one shared head for both towers: a single joint embedding space.
+        self.joint_head = (nn.Identity() if self.embed_dim == native_dim
+                           else nn.Linear(native_dim, self.embed_dim))
+
+    # ------------------------------------------------------------------ vision
+    def forward_image(self, image: torch.Tensor, return_patches: bool = False):
+        """Summary embedding (B, D); with return_patches a (cls, patches) tuple."""
+        out = self.vision_tower(pixel_values=image)
+        cls = self.joint_head(out.pooler_output)
+        if return_patches:
+            return cls, self.joint_head(out.last_hidden_state)
+        return cls
+
+    # ------------------------------------------------------------------- text
+    def forward_text(self, text: torch.Tensor,
+                     attention_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
+        """Token ids (B, L) -> joint-space embedding (B, D), unnormalised.
+
+        Pooled at the last position, as SigLIP2 is trained (right padding; the last
+        slot is the learned readout). ``attention_mask`` (0/1, same layout as
+        ``input_ids``) masks the padded positions inside the bidirectional encoder.
+        """
+        out = self.text_tower(input_ids=text, attention_mask=attention_mask)
+        return self.joint_head(out.pooler_output)
+
+    # ----------------------------------------------------------------- logits
+    def encode_image(self, image: torch.Tensor, return_patches: bool = False):
+        return self.forward_image(image, return_patches=return_patches)
+
+    def encode_text(self, text: torch.Tensor, attention_mask: Optional[torch.Tensor] = None):
+        if isinstance(text, dict) or hasattr(text, "input_ids"):  # plain dict or a tokenizer BatchEncoding
+            mask = text.get("attention_mask") if isinstance(text, dict) else getattr(text, "attention_mask", None)
+            return self.forward_text(text["input_ids"], mask)
+        return self.forward_text(text, attention_mask)
+
+    def logits(self, image_features: torch.Tensor, text_features: torch.Tensor) -> torch.Tensor:
+        """exp(scale) * <img, txt> + bias for already L2-normalised features, (N_img, N_txt)."""
+        out = self.logit_scale.exp() * image_features @ text_features.t()
+        if self.logit_bias is not None:
+            out = out + self.logit_bias
+        return out
+
+    def forward(self, image: torch.Tensor, text: torch.Tensor,
+                attention_mask: Optional[torch.Tensor] = None):
+        image_features = F.normalize(self.forward_image(image), dim=-1)
+        text_features = F.normalize(self.forward_text(text, attention_mask), dim=-1)
+        logits_per_image = self.logits(image_features, text_features)
+        return logits_per_image, logits_per_image.t()
+
+
 # =============================================================================
 # Checkpoint loading: official OpenAI TorchScript .pt files (or converted plain
-# state dicts), with the architecture inferred from the weights themselves.
+# state dicts), with the architecture inferred from the weights themselves; and
+# SigLIP2 from the HuggingFace Hub (or a local model directory).
 # =============================================================================
 
 DEFAULT_WEIGHTS_DIR = Path("/data/ssarkar/vlm/weights/openai-clip")
@@ -269,6 +360,15 @@ DEFAULT_WEIGHTS_DIR = Path("/data/ssarkar/vlm/weights/openai-clip")
 CLIP_VARIANTS = {
     "ViT-B/16": "ViT-B-16.pt",
     "ViT-B/32": "ViT-B-32.pt",
+}
+
+# SigLIP2 variants the user trains (bare name -> HF repo). The trailing number is
+# the image resolution in pixels; the native joint space of the base models is 768-d
+# and the trained shared space is 256-d (see SigLIP2 / `embed_dim` in config.yaml).
+SIGLIP2_VARIANTS = {
+    "siglip2-base-patch32-256": "google/siglip2-base-patch32-256",
+    "siglip2-base-patch16-256": "google/siglip2-base-patch16-256",
+    "siglip2-large-patch16-256": "google/siglip2-large-patch16-256",
 }
 
 
@@ -362,36 +462,119 @@ def resolve_weight_path(image_model_name: Union[str, Path],
         f"under {weights_dir or DEFAULT_WEIGHTS_DIR} or a path to a .pt file")
 
 
-def get_clip(image_model_name: Union[str, Path] = "ViT-B/16",
-             weights_dir: Optional[Union[str, Path]] = None,
-             logit_scale_init: float = float(np.log(1 / 0.07)),
-             logit_bias_init: Optional[float] = None) -> OpenAICLIP:
-    """Load an unfrozen OpenAI CLIP (both towers trainable) from its .pt checkpoint."""
-    return build_model(resolve_weight_path(image_model_name, weights_dir),
+def is_siglip2(image_model_name: Union[str, Path]) -> bool:
+    """True for any SigLIP2 name (bare variant, google/siglip2-... or a local dir)."""
+    return "siglip" in str(image_model_name).lower()
+
+
+def resolve_siglip2_name(image_model_name: Union[str, Path]) -> str:
+    """Bare variant name -> HF repo id; repo ids and local model dirs pass through."""
+    name = str(image_model_name)
+    if name in SIGLIP2_VARIANTS:
+        return SIGLIP2_VARIANTS[name]
+    if "/" in name:  # an HF repo id like google/siglip2-base-patch32-256
+        return name
+    p = Path(name)
+    if (p / "config.json").is_file():
+        return str(p)
+    raise FileNotFoundError(
+        f"SigLIP2 weights not found for {name!r}: expected one of {sorted(SIGLIP2_VARIANTS)}, "
+        f"an HF repo id (e.g. google/siglip2-base-patch32-256) or a local model directory")
+
+
+def build_siglip2(image_model_name: Union[str, Path],
+                  joint_dim: int = 256,
+                  pretrained: bool = True) -> SigLIP2:
+    """Load an unfrozen SigLIP2 (both towers trainable) and add the shared joint head.
+
+    ``joint_dim`` is the shared embedding space dimension (default 256 — the whole
+    256-d space, matching the 256-d image embeddings). Set it to the tower's native
+    dimension (768 for base) to train in the native space instead (no head).
+    """
+    name = resolve_siglip2_name(image_model_name)
+    from transformers import AutoConfig, AutoModel  # lazy: model.py imports without transformers
+    if pretrained:
+        base = AutoModel.from_pretrained(name)
+    else:  # random weights (tests / scratch architectures)
+        base = AutoModel.from_config(AutoConfig.from_pretrained(name))
+    return SigLIP2(base, joint_dim=joint_dim).eval()
+
+
+def get_model(image_model_name: Union[str, Path] = "ViT-B/16",
+              weights_dir: Optional[Union[str, Path]] = None,
+              joint_dim: Optional[int] = None,
+              logit_scale_init: float = float(np.log(1 / 0.07)),
+              logit_bias_init: Optional[float] = None):
+    """Load the unfrozen backbone selected by ``image_model_name`` (both towers trainable).
+
+    * ``"ViT-B/16"`` / ``"ViT-B/32"`` / a .pt path -> ``OpenAICLIP`` (native 512-d joint space).
+    * ``"siglip2-base-patch32-256"`` / ``google/siglip2-...`` -> ``SigLIP2``; the shared joint
+      space is ``joint_dim`` (default 256 — the full 256-d space; 768 = the native space).
+    """
+    name = str(image_model_name)
+    if is_siglip2(name):
+        return build_siglip2(name, joint_dim=joint_dim if joint_dim else 256)
+    return build_model(resolve_weight_path(name, weights_dir),
                        logit_scale_init, logit_bias_init)
+
+
+# back-compat alias (older scripts / load.py expect get_clip)
+get_clip = get_model
 
 
 def clip_variant_info(image_model_name: Union[str, Path] = "ViT-B/16") -> dict:
     """Static per-variant metadata used by the data pipeline (grid, tokenizer, ...).
 
-    The tokenizer is the same CLIP BPE for both variants (vocab 49408, ctx 77,
-    EOS/pad 49407); only the patch size differs.
+    OpenAI CLIP: same BPE tokenizer for both variants (vocab 49408, ctx 77,
+    EOS/pad 49407); only the patch size differs. SigLIP2 (parsed from the name
+    ``siglip2-<size>-patch<P>-<R>``): Gemma-style tokenizer (vocab 256000, ctx 64,
+    pad 0 / eos 1), grid = R/P, and the 0.5/0.5 image normalisation (OpenAI CLIP uses
+    its own statistics). ``embed_dim`` is the native tower output (the trained shared
+    space is set by the model's ``embed_dim`` hparam, 256 for SigLIP2).
     """
     name = str(image_model_name)
     if name == "ViT-B/16":
         patch_size, grid = 16, 14
     elif name == "ViT-B/32":
         patch_size, grid = 32, 7
+    elif is_siglip2(name):
+        m = re.search(r"siglip2-[a-z0-9]+-patch(\d+)-(\d+)", name.lower())
+        if not m:
+            raise ValueError(
+                f"cannot parse SigLIP2 variant {name!r} (expected 'siglip2-<size>-patch<P>-<R>', "
+                f"e.g. siglip2-base-patch32-256 or google/siglip2-base-patch32-256)")
+        patch_size, image_size = int(m.group(1)), int(m.group(2))
+        if image_size % patch_size != 0:
+            raise ValueError(f"{name}: image size {image_size} is not divisible by patch size {patch_size}")
+        return {
+            "name": name,
+            "patch_size": patch_size,
+            "grid": image_size // patch_size,
+            "image_resolution": image_size,
+            "embed_dim": 768,
+            "context_length": 64,
+            "vocab_size": 256000,
+            "eos_token_id": 1,
+            "pad_token_id": 0,
+            "tokenizer_name": resolve_siglip2_name(name),
+            "image_mean": [0.5, 0.5, 0.5],
+            "image_std": [0.5, 0.5, 0.5],
+        }
     else:
-        raise ValueError(f"unknown CLIP variant {name!r}; expected one of {sorted(CLIP_VARIANTS)}")
+        raise ValueError(
+            f"unknown variant {name!r}; expected one of {sorted(CLIP_VARIANTS)} "
+            f"or a SigLIP2 name (siglip2-<size>-patch<P>-<R> / google/siglip2-...)")
     return {
         "name": name,
         "patch_size": patch_size,
         "grid": grid,
         "embed_dim": 512,
+        "image_resolution": 224,
         "context_length": 77,
         "vocab_size": 49408,
         "eos_token_id": 49407,
         "pad_token_id": 49407,
         "tokenizer_name": "openai/clip-vit-base-patch16",
+        "image_mean": [0.48145466, 0.4578275, 0.40821073],
+        "image_std": [0.26862954, 0.26130258, 0.27577711],
     }

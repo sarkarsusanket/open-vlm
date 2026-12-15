@@ -1,5 +1,5 @@
 import os
-os.environ['CUDA_VISIBLE_DEVICES'] = "2,4,5,7"
+os.environ['CUDA_VISIBLE_DEVICES'] = "5"
 # NCCL 2.30.x on this driver/fabric setup cannot bind NVLink SHARP (NVLS) multicast
 # memory ("Failed to bind NVLS ... CUDA error 401"); fall back to regular P2P/SHM rings
 os.environ.setdefault('NCCL_NVLS_ENABLE', '0')
@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from lightning.pytorch.cli import LightningCLI
 from lightning.pytorch.callbacks import Callback, ModelCheckpoint
 
-from model import get_clip
+from model import get_model
 from loss import (
     build_pair_loss,
     CounterfactualMarginLoss,
@@ -35,20 +35,23 @@ torch.set_float32_matmul_precision("high")
 
 
 class CLIPLightningModule(pl.LightningModule):
-    """End-to-end OpenAI CLIP (ViT-B/16 or ViT-B/32) on the raw aerial data.
+    """End-to-end vision-language backbone (OpenAI CLIP ViT-B/16 | ViT-B/32, or
+    SigLIP2 google/siglip2-*) on the raw aerial data.
 
-    Both towers are unfrozen; the native 512-d joint space is the shared embedding
-    space (no projection head). The ViT always emits CLS + patch tokens: the CLS is
-    used for every text<->image loss and the patches feed the region loss wherever
-    masks are given. Text pools at the EOS token (right padding, pad == EOS).
+    Both towers are unfrozen; the shared embedding space is ``embed_dim``: the native
+    512-d joint space for OpenAI CLIP, and the 256-d space produced by SigLIP2's shared
+    joint head (768 -> 256) for SigLIP2. The image summary (CLS / pooled head) is used
+    for every text<->image loss and the patch tokens feed the region loss wherever masks
+    are given. The OpenAI text tower pools at the EOS token (right padding, pad == EOS);
+    the SigLIP2 text tower is bidirectional and pools at the last position.
     """
 
     def __init__(
         self,
-        # CLIP variant + weights (one source of truth; linked to the datamodule)
-        image_model_name: str = "ViT-B/16",
-        weights_dir: str = "/data/ssarkar/vlm/weights/openai-clip",
-        embed_dim: int = 512,
+        # vision-language backbone (one source of truth; linked to the datamodule)
+        image_model_name: str = "ViT-B/16",  # ViT-B/16 | ViT-B/32 | google/siglip2-base-patch32-256
+        weights_dir: str = "/data/ssarkar/vlm/weights/openai-clip",  # OpenAI CLIP .pt (SigLIP2 loads from HF)
+        embed_dim: int = 512,  # shared joint space: 512 = OpenAI CLIP native; 256 = SigLIP2 shared head
         image_resolution: int = 224,
         context_length: int = 77,
         tokenizer_name: str = "openai/clip-vit-base-patch16",
@@ -95,12 +98,13 @@ class CLIPLightningModule(pl.LightningModule):
         else:
             logit_kwargs = {}
 
-        self.model = get_clip(
+        self.model = get_model(
             image_model_name=image_model_name,
             weights_dir=weights_dir,
+            joint_dim=embed_dim,  # SigLIP2: shared joint space (768 -> embed_dim head); CLIP: native 512
             **logit_kwargs,
         )
-        # get_clip() returns the model in eval mode (its inference default); flip to train
+        # get_model() returns the model in eval mode (its inference default); flip to train
         # at construction so Lightning's "modules in eval mode" check (which runs before
         # on_train_start) sees train mode. No numerical effect for CLIP (no dropout / BN);
         # Lightning still switches to eval around each validation round.
@@ -365,7 +369,7 @@ class CLIPLightningModule(pl.LightningModule):
         return total
 
     def on_train_start(self):
-        # get_clip() hands the model back in eval mode (its inference default); put it in
+        # get_model() hands the model back in eval mode (its inference default); put it in
         # train mode for fitting. Numerically a no-op for CLIP (no dropout / BatchNorm),
         # but it clears Lightning's "N module(s) in eval mode" warning. Lightning restores
         # this mode after every validation round. (LightningModule hook: no arguments,
@@ -379,10 +383,13 @@ class CLIPLightningModule(pl.LightningModule):
         return self._shared_step(batch, batch_idx, "val")
 
     def configure_optimizers(self):
+        # "ln" matches the OpenAI CLIP layernorms (ln_pre/ln_post); "norm" the SigLIP2 ones
+        # (post_layernorm / final_layer_norm / layer_norm1 / head.layernorm)
         exclude = (
             lambda n, p: p.ndim < 2
             or "bn" in n
             or "ln" in n
+            or "norm" in n
             or "bias" in n
             or "logit_scale" in n
         )
@@ -698,8 +705,11 @@ def cli_main(default_config_filename="./configs/default.yaml"):
     # Fail fast on a stuck rank: Lightning's default NCCL watchdog timeout is 30 minutes,
     # so a rank that dies mid-step (e.g. a CUDA OOM) makes its peers stall for half an
     # hour before aborting. 5 minutes is plenty for any legitimate collective here.
+    # Override with CLIP_NCCL_TIMEOUT_MIN (e.g. 30 while diagnosing dataloader starvation,
+    # so a transient I/O stall no longer kills the whole job).
     if isinstance(cli.trainer.strategy, pl.strategies.DDPStrategy):
-        cli.trainer.strategy._timeout = timedelta(minutes=5)
+        cli.trainer.strategy._timeout = timedelta(
+            minutes=int(os.environ.get("CLIP_NCCL_TIMEOUT_MIN", "5")))
         # TEMP-DIAG (epoch-1 hang): the loss graph is data-dependent (region/text branches),
         # so a rank can end a step with fewer gradient-bearing params than its peers -> the
         # DDP reducer's allreduce sequence desyncs and the first training step deadlocks.

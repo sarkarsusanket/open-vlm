@@ -193,7 +193,8 @@ class BlockIndex:
 @dataclass
 class SampleConfig:
     image_resolution: int = 224
-    grid: int = 14              # patch grid of the CLIP variant (14 for B/16, 7 for B/32)
+    grid: int = 14              # patch grid of the trained variant (14 for B/16, 7 for B/32,
+                                # 8 for siglip2 patch32 @ 256px)
     train: bool = True
     crop_scale: Tuple[float, float] = (0.5, 1.0)
     hflip_prob: float = 0.0
@@ -206,6 +207,9 @@ class SampleConfig:
     use_keywords: bool = True
     use_masks: bool = False
     max_regions_per_image: int = 8
+    # per-variant image normalisation (OpenAI CLIP statistics by default; SigLIP2 uses 0.5/0.5)
+    image_mean: Tuple[float, ...] = (0.48145466, 0.4578275, 0.40821073)
+    image_std: Tuple[float, ...] = (0.26862954, 0.26130258, 0.27577711)
 
 
 class SampleBuilder:
@@ -241,7 +245,9 @@ class SampleBuilder:
         img = img.crop((l, t, l + cw, t + ch)).resize((res, res), Image.Resampling.BICUBIC)
         if flip:
             img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-        arr = (np.asarray(img, dtype=np.float32) / 255.0 - MEAN) / STD
+        mean = np.asarray(cfg.image_mean, dtype=np.float32)
+        std = np.asarray(cfg.image_std, dtype=np.float32)
+        arr = (np.asarray(img, dtype=np.float32) / 255.0 - mean) / std
         out = {
             "image": np.ascontiguousarray(arr.transpose(2, 0, 1)),
             "summary": summ.strip(),
